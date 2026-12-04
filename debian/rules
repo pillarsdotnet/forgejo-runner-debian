@@ -1,0 +1,92 @@
+#!/usr/bin/make -f
+#
+# A binary repack. forgejo-runner is Go and upstream publishes a statically
+# linked binary per target, so this packages that rather than rebuilding it.
+# Rebuilding would mean a Go toolchain and the module graph of act, Gitea's
+# act_runner and Forgejo's fork of both, to arrive at bytes upstream already
+# signs.
+#
+# NOTHING IS DOWNLOADED AT BUILD TIME. debian/orig-source.sh fetches the
+# binary, verifies UPSTREAM'S OPENPGP SIGNATURE over it against the key pinned
+# in debian/upstream/signing-key.asc, and assembles the orig tarball - once,
+# beforehand. A rules file that fetched from the network could not build in an
+# isolated chroot and would have nothing to verify against.
+#
+# TWO CHECKSUM FILES, as in the uv and yq-go packages and for the same reason:
+#
+#   debian/upstream/checksums      upstream's own published sum, naming the
+#                                  asset as upstream names it. The record of
+#                                  what was attested.
+#
+#   debian/upstream/binary-sha256  the sum of the binary as it sits in the
+#                                  orig tarball, which is what this file can
+#                                  still check after dpkg-source has unpacked
+#                                  it and the tarball is gone.
+
+include /usr/share/dpkg/architecture.mk
+include /usr/share/dpkg/pkg-info.mk
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+
+override_dh_auto_build:
+	sha256sum --check --strict debian/upstream/binary-sha256
+	mkdir -p debian/staged
+	# Installed under the plain command name: the orig carries the asset
+	# with its target triple, which is not a command anybody types.
+	install -m 0755 forgejo-runner-linux-amd64 debian/staged/forgejo-runner
+	# cobra generates these and upstream ships none. powershell is offered
+	# too and is not packaged: nothing in this estate reads it.
+	for shell in bash zsh fish; do \
+	    ./debian/staged/forgejo-runner completion $$shell \
+	        > debian/staged/forgejo-runner.$$shell; \
+	done
+	# Upstream ships no manual page, so one is generated from the binary.
+	# See debian/make-manpage.sh for what it covers and what it does not.
+	./debian/make-manpage.sh debian/staged/forgejo-runner \
+	    "$(DEB_VERSION_UPSTREAM)" debian/staged/forgejo-runner.1 \
+	    "runner for Forgejo Actions"
+
+override_dh_auto_install:
+	install -D -m 0755 debian/staged/forgejo-runner \
+	    debian/forgejo-runner/usr/bin/forgejo-runner
+	install -D -m 0644 debian/staged/forgejo-runner.1 \
+	    debian/forgejo-runner/usr/share/man/man1/forgejo-runner.1
+	install -D -m 0644 debian/staged/forgejo-runner.bash \
+	    debian/forgejo-runner/usr/share/bash-completion/completions/forgejo-runner
+	install -D -m 0644 debian/staged/forgejo-runner.zsh \
+	    debian/forgejo-runner/usr/share/zsh/vendor-completions/_forgejo-runner
+	install -D -m 0644 debian/staged/forgejo-runner.fish \
+	    debian/forgejo-runner/usr/share/fish/vendor_completions.d/forgejo-runner.fish
+
+override_dh_auto_test:
+	# THAT THE PACKAGED BINARY IS THE VERSION THIS PACKAGE CLAIMS, which is
+	# the failure the version in debian/changelog cannot catch by itself: a
+	# stale orig tarball builds and installs perfectly well under a new
+	# version number.
+	test "$$(./debian/staged/forgejo-runner --version)" \
+	    = "forgejo-runner version v$(DEB_VERSION_UPSTREAM)" \
+	    || { echo "the binary is not v$(DEB_VERSION_UPSTREAM)" >&2; \
+	         ./debian/staged/forgejo-runner --version >&2; exit 1; }
+	# And that it does something, rather than only printing a version.
+	# generate-config exercises the config layer the daemon reads.
+	./debian/staged/forgejo-runner generate-config > debian/staged/selftest.yaml
+	for key in log runner cache container host server; do \
+	    grep -qE "^$$key:" debian/staged/selftest.yaml \
+	        || { echo "generated config has no $$key section" >&2; exit 1; }; \
+	done
+
+override_dh_auto_clean:
+	dh_auto_clean
+	rm -rf debian/staged
+
+# Statically linked: nothing dynamic to scan, and leaving this on would leave
+# $${shlibs:Depends} unresolved and emit an empty Depends field.
+override_dh_shlibdeps:
+
+# Upstream ships it stripped already - measured 2026-12-03, "file" reports
+# "statically linked ... stripped". Running dh_strip would also produce an
+# empty dbgsym package.
+override_dh_strip:

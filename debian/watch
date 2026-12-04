@@ -1,0 +1,21 @@
+version=4
+# NOTIFICATION, and verification too, but NOT the fetch this package builds
+# from - see debian/orig-source.sh. Upstream publishes bare ELF binaries as
+# release assets, one per target triple, with no tarball for uscan to repack,
+# so "uscan --report" is what this file is for.
+#
+# pgpsigurlmangle IS SET, and this is the first package in the estate able to
+# set it: upstream signs every asset with the Forgejo release key, pinned in
+# debian/upstream/signing-key.asc. So uscan checks the same signature
+# debian/orig-source.sh checks, and a report of a new version is already a
+# report of a signed one.
+#
+# TWO LINES ARE MAINTAINED UPSTREAM AT ONCE and uscan will only ever point at
+# the higher one. 13.3.0 (2026-12-01) and 12.13.3 (2026-12-02) were current
+# together, the latter a backport to the 12.13 series released a day after the
+# former. Tracking 13.x is deliberate; a report naming a 12.13.x is not a
+# downgrade to take.
+opts="filenamemangle=s%.*/v?([\d.]+)/forgejo-runner-[\d.]+-linux-amd64$%forgejo-runner-$1.tar.gz%,\
+pgpsigurlmangle=s%$%.asc%" \
+  https://code.forgejo.org/forgejo/runner/releases \
+  (?:.*?/)?v?([\d.]+)/forgejo-runner-[\d.]+-linux-amd64$ debian uupdate

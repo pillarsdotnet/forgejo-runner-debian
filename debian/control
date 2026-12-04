@@ -1,0 +1,57 @@
+Source: forgejo-runner
+Section: devel
+Priority: optional
+Maintainer: Robert August Vincent II <pillarsdotnet@gmail.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ help2man,
+Standards-Version: 4.7.0
+Homepage: https://code.forgejo.org/forgejo/runner
+Rules-Requires-Root: no
+Vcs-Git: ssh://forgejo@forgejo.bobbalisa.org:65432/pillarsdotnet/forgejo-runner-debian.git
+Vcs-Browser: https://forgejo.bobbalisa.org/pillarsdotnet/forgejo-runner-debian
+
+# NO SYSTEMD UNIT, DELIBERATELY, and this is the one thing that makes this
+# package different from the third-party build it replaces.
+#
+# roles/forgejo in the bobbalisa_public estate templates its own
+# /etc/systemd/system/forgejo-runner.service, parameterised on the runner's
+# user, working directory, MemoryMax and whether the forge runs on the same
+# host. A unit shipped at /usr/lib/systemd/system/forgejo-runner.service is
+# shadowed by that one, so the package's copy was never the unit that ran -
+# measured on racknerd 2026-12-03, where the active FragmentPath was the
+# role's file and ExecStart pointed at the binary, not at anything the
+# package placed.
+#
+# Shipping a unit anyway would recreate exactly that confusion: two files of
+# the same name, one of them inert, and a package upgrade able to touch a
+# service it does not define. The binary is the package's business; the
+# service is the role's.
+#
+# NO forgejo-runner USER AND NO CONFIG, for the same reason. The role creates
+# the user, owns /var/lib/forgejo-runner and writes config.yml there. A
+# postinst that created a second opinion about any of those would be a
+# postinst fighting Ansible.
+Package: forgejo-runner
+Architecture: amd64
+Multi-Arch: foreign
+Depends:
+ ${misc:Depends},
+Description: runner for Forgejo Actions
+ The Forgejo Actions runner polls a Forgejo instance for queued jobs and runs
+ them, normally in Docker containers whose images the workflow names. It is
+ the component that turns a .forgejo/workflows file into something that
+ executes.
+ .
+ It also runs workflows locally, without a server: "forgejo-runner exec"
+ takes an event name or an action and runs the matching job against the
+ working tree, which is useful for testing a workflow before pushing it.
+ .
+ This package repackages the binary upstream publishes, which is statically
+ linked. Upstream signs every release asset with the Forgejo release key, and
+ that signature - not merely the checksum published beside the file - is what
+ debian/orig-source.sh verifies before the binary enters the source package.
+ .
+ It deliberately ships no systemd unit, no runner user and no configuration:
+ on this estate those belong to Ansible, which templates a unit of the same
+ name. See the comment in debian/control.

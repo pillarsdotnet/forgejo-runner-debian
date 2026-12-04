@@ -1,0 +1,15 @@
+forgejo-runner (13.3.0-1) unstable; urgency=medium
+
+  * Independent packaging of the upstream release binary, replacing both the
+    third-party build this estate used to install and the pinned download
+    roles/forgejo kept in /usr/local/bin.
+  * Verify upstream's OpenPGP signature, not only the checksum published
+    beside the asset: debian/upstream/signing-key.asc pins the Forgejo
+    release key, and a sum fetched from the same host as the file it
+    describes proves nothing on its own.
+  * Ship no systemd unit, no runner user and no configuration; roles/forgejo
+    owns all three and templates a unit of the same name.
+  * Generate a manual page and bash, zsh and fish completions from the
+    binary, neither of which upstream ships.
+
+ -- Robert August Vincent II <pillarsdotnet@gmail.com>  Thu, 03 Dec 2026 20:10:16 -0500

@@ -1,0 +1,6 @@
+# Statically linked ON PURPOSE: it is what upstream publishes for a Go
+# program, and it is why this package declares no library dependencies.
+forgejo-runner: statically-linked-binary [usr/bin/forgejo-runner]
+
+# Not going to Debian, so there is no ITP bug for a first upload to close.
+forgejo-runner: initial-upload-closes-no-bugs

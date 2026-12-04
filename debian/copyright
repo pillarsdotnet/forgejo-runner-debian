@@ -1,0 +1,47 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: forgejo-runner
+Upstream-Contact: https://code.forgejo.org/forgejo/runner/issues
+Source: https://code.forgejo.org/forgejo/runner
+
+# A BINARY REPACK, so this file describes a build rather than a source tree.
+# The orig tarball carries one statically linked ELF binary and no source, and
+# the licence below is the one upstream distributes that binary under.
+#
+# THE AGGREGATE IS GPL-3.0-OR-LATER, which is what upstream's README states:
+# "Forgejo Runner is distributed under the terms of the GPL version 3.0 or any
+# later version." Individual files in the source tree carry a narrower
+# SPDX-License-Identifier - main.go is "Copyright 2022 The Gitea Authors" and
+# MIT, inherited from Gitea's act_runner, which in turn derives from nektos
+# act - and those permissive terms are compatible with being distributed as
+# part of a GPL-3.0-or-later whole. The binary is that whole, so GPL-3.0+ is
+# what applies to it.
+#
+# Complete corresponding source for the binary is the tagged upstream
+# revision debian/watch and debian/orig-source.sh name, at the URL above.
+
+Files: *
+Copyright: 2022-2026 The Forgejo Authors
+           2022 The Gitea Authors
+           2019-2022 The nektos/act Authors
+License: GPL-3.0-or-later
+
+Files: debian/*
+Copyright: 2026 Robert August Vincent II <pillarsdotnet@gmail.com>
+License: GPL-3.0-or-later
+
+License: GPL-3.0-or-later
+ This program is free software: you can redistribute it and/or modify it
+ under the terms of the GNU General Public License as published by the Free
+ Software Foundation, either version 3 of the License, or (at your option)
+ any later version.
+ .
+ This program is distributed in the hope that it will be useful, but WITHOUT
+ ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+ more details.
+ .
+ You should have received a copy of the GNU General Public License along with
+ this program. If not, see <https://www.gnu.org/licenses/>.
+ .
+ On a Debian system the full text of the GNU General Public License version 3
+ is in /usr/share/common-licenses/GPL-3.

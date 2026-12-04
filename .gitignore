@@ -1,0 +1,8 @@
+# Build products and the unpacked orig, none of which belong in the repository.
+/debian/.debhelper/
+/debian/debhelper-build-stamp
+/debian/files
+/debian/forgejo-runner/
+/debian/forgejo-runner.substvars
+/debian/staged/
+/forgejo-runner-linux-amd64

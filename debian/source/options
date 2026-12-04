@@ -1,0 +1,5 @@
+# The upstream payload sits at the top level of the source tree, unpacked from
+# the orig tarball by dpkg-source rather than committed, so it must not also
+# appear in the Debian diff. Without this, dpkg-source records the binary as a
+# local change and the .debian.tar.xz carries a second copy of it.
+extend-diff-ignore = "^[^/]*$"

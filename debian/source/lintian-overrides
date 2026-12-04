@@ -1,0 +1,11 @@
+# THE ORIG TARBALL CANNOT CARRY AN UPSTREAM SIGNATURE, because upstream does
+# not publish a tarball at all. The release assets are bare ELF binaries, each
+# with its own detached .asc, and debian/orig-source.sh assembles the tarball
+# locally after verifying that signature against the key pinned in
+# debian/upstream/signing-key.asc.
+#
+# So the attestation this tag asks for exists and is checked - it just covers
+# the binary inside the tarball rather than the tarball, which no upstream
+# signature could, the tarball having been made here. debian/watch sets
+# pgpsigurlmangle so uscan verifies the same signature.
+forgejo-runner source: orig-tarball-missing-upstream-signature
