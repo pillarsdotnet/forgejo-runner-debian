@@ -1,7 +1,7 @@
 # `forgejo-runner-debian`
 
 Independent Debian packaging for
-[`forgejo-runner`](https://code.forgejo.org/forgejo/runner), the Forgejo
+[`forgejo-runner`](https://code.forgejo.org/forgejo/runner), the `Forgejo`
 Actions runner.
 
 **This is the package that gets the runner out of `/usr/local/bin`.**
@@ -15,7 +15,7 @@ command that runs.
 ## It verifies upstream's signature, and it is the first package here that can
 
 Upstream publishes a detached `.asc` for every release asset, signed by the
-Forgejo release key. `debian/upstream/signing-key.asc` pins that key and
+`Forgejo` release key. `debian/upstream/signing-key.asc` pins that key and
 `debian/orig-source.sh` refuses any asset whose signature does not verify
 against it, asserting the primary fingerprint
 `EB114F5E6C0DC2BCDD183550A4B61A2DC5923710` rather than trusting whatever key
@@ -71,7 +71,7 @@ asserts that the binary reports the version `debian/changelog` claims — a
 stale orig builds perfectly well under a new version number otherwise — and
 runs `generate-config`, checking every section the daemon reads is present.
 
-Two lintian complaints are expected and shared with the rest of the estate:
+Two `lintian` complaints are expected and shared with the rest of the estate:
 `bad-distribution-in-changes-file`, because `unstable` is the convention here
 for packages that go to this registry rather than to Ubuntu, and
 `vcs-field-uses-not-recommended-uri-format`, because the `Vcs-Git` field names

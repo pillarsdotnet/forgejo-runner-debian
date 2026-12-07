@@ -6,9 +6,9 @@
 # other repacks' in this estate. Upstream publishes "<asset>.sha256" beside
 # every asset, and that file is nearly worthless on its own: anyone able to
 # replace the binary on that host can replace the sum next to it in the same
-# breath. The same reasoning is already written down in this estate - see the
-# shellcheck step in bobbalisa_public's lint workflow, "one fetched from the
-# same place as the file proves nothing".
+# breath. The same reasoning is already written down in this estate - see
+# bobbalisa_public's lint workflow, at the step that installs shellcheck: "one
+# fetched from the same place as the file proves nothing".
 #
 # What upstream ALSO publishes is "<asset>.asc", an OpenPGP signature made by
 # the Forgejo release key. That key is pinned in debian/upstream/signing-key.asc
