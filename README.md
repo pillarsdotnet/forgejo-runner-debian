@@ -37,8 +37,8 @@ verifies an attestation.
 creates the `forgejo-runner` user and owns `/var/lib/forgejo-runner`. A unit
 shipped at `/usr/lib/systemd/system/forgejo-runner.service` is shadowed by
 the role's file, so the third-party package's copy was never the unit that
-ran — measured on `racknerd` on 2026-12-03, where the active `FragmentPath`
-was the role's.
+ran — measured on a runner host on 2026-12-03, where the active
+`FragmentPath` was the role's.
 
 Shipping one anyway would recreate that confusion: two files of the same
 name, one inert, and a package upgrade able to touch a service it does not

@@ -13,7 +13,7 @@ Build-Depends:
 Standards-Version: 4.7.4
 Homepage: https://code.forgejo.org/forgejo/runner
 Rules-Requires-Root: no
-Vcs-Git: ssh://forgejo@forgejo.bobbalisa.org:65432/pillarsdotnet/forgejo-runner-debian.git
+Vcs-Git: https://forgejo.bobbalisa.org/pillarsdotnet/forgejo-runner-debian.git
 Vcs-Browser: https://forgejo.bobbalisa.org/pillarsdotnet/forgejo-runner-debian
 
 # NO SYSTEMD UNIT, DELIBERATELY, and this is the one thing that makes this
@@ -24,7 +24,7 @@ Vcs-Browser: https://forgejo.bobbalisa.org/pillarsdotnet/forgejo-runner-debian
 # user, working directory, MemoryMax and whether the forge runs on the same
 # host. A unit shipped at /usr/lib/systemd/system/forgejo-runner.service is
 # shadowed by that one, so the package's copy was never the unit that ran -
-# measured on racknerd 2026-12-03, where the active FragmentPath was the
+# measured on a runner host 2026-12-03, where the active FragmentPath was the
 # role's file and ExecStart pointed at the binary, not at anything the
 # package placed.
 #
