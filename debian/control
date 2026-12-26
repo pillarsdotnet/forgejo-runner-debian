@@ -13,8 +13,8 @@ Build-Depends:
 Standards-Version: 4.7.4
 Homepage: https://code.forgejo.org/forgejo/runner
 Rules-Requires-Root: no
-Vcs-Git: https://forgejo.bobbalisa.org/pillarsdotnet/forgejo-runner-debian.git
-Vcs-Browser: https://forgejo.bobbalisa.org/pillarsdotnet/forgejo-runner-debian
+Vcs-Git: https://github.com/pillarsdotnet/forgejo-runner-debian.git
+Vcs-Browser: https://github.com/pillarsdotnet/forgejo-runner-debian
 
 # NO SYSTEMD UNIT, DELIBERATELY, and this is the one thing that makes this
 # package different from the third-party build it replaces.
