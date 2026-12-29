@@ -46,8 +46,13 @@ scan:
   # THE EXCLUSION IS THIS ONE PATH, not a severity floor and not a list of
   # accepted CVEs. If it ever stops being true that nothing under it ships,
   # the right answer is to notice that rather than to widen this.
+  # THE GLOB IS NOT DECORATION. .forgejo/registry-upload copies the tree
+  # into a staging directory and scans that, so the path under the scan
+  # root is "src/act/runner/testdata", not "act/...". A bare relative path
+  # matched nothing and the scan kept failing on the same four findings
+  # while looking exactly as though the exclusion were in force.
   skip-dirs:
-    - act/runner/testdata
+    - "**/act/runner/testdata"
 
 # Any finding fails the run. No severity floor, on purpose: the standing rule
 # for anything published out of this tree is zero findings, low ones included.
