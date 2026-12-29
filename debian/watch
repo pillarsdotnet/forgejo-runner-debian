@@ -1,6 +1,13 @@
 version=4
 # NOTIFICATION, and verification too, but NOT the fetch this package builds
-# from - see debian/orig-source.sh. Upstream publishes bare ELF binaries as
+# from - see debian/upstream-source, which pins a commit and is the only
+# thing a build reads.
+#
+# THE SIGNATURE CHECK HERE IS NOW THE ONLY ONE LEFT. Since 2026-12-29 this
+# package builds from source, and upstream signs no tag or commit, so this
+# file is where upstream's key is still used: a report of a new version is a
+# report of a signed release binary, which is the moment to decide whether
+# to move the pin. Upstream publishes bare ELF binaries as
 # release assets, one per target triple, with no tarball for uscan to repack,
 # so "uscan --report" is what this file is for.
 #

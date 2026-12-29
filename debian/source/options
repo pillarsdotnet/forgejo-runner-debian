@@ -1,5 +1,14 @@
-# The upstream payload sits at the top level of the source tree, unpacked from
+# The upstream source sits at the top level of the build tree, unpacked from
 # the orig tarball by dpkg-source rather than committed, so it must not also
-# appear in the Debian diff. Without this, dpkg-source records the binary as a
-# local change and the .debian.tar.xz carries a second copy of it.
-extend-diff-ignore = "^[^/]*$"
+# appear in the Debian diff.
+#
+# IT WAS "^[^/]*$" UNTIL 2026-12-29, which ignores top-level FILES only. That
+# was right while the orig held one bare binary. Building from source means
+# the orig brings top-level DIRECTORIES too - act/, internal/, vendor/ and
+# the rest - and every file inside them has a slash, so the old pattern
+# ignored none of them and dpkg-source recorded the entire upstream tree as a
+# local change.
+#
+# The pattern below ignores everything that is not debian/, which is exactly
+# what this repository owns.
+extend-diff-ignore = "^(?!debian/)"

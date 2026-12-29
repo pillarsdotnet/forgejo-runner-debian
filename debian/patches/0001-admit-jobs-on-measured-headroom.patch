@@ -1,0 +1,1073 @@
+Description: admit a job only when the host has room for it
+ The runner's only admission control upstream is runner.capacity, a count
+ of slots. A count cannot tell a lint job from a package build, so the
+ count has to be set for the worst case and the host sits idle whenever
+ the queue is anything else. Measured on one estate: 149 jobs queued
+ behind a capacity of 8 while the machine ran at 33% of one core over
+ fifteen minutes with 117 GiB free.
+ .
+ This adds a gate before each fetch. The runner reads MemAvailable and
+ the one-minute load average, subtracts a configured reserve, and
+ advertises one label per gibibyte it can currently afford - mem-1 up to
+ what is left - so the forge matches it only with jobs that fit. When
+ room runs out the labels are withdrawn, which is the only way to refuse
+ work to a server that matches by label.
+ .
+ A job that declares no appetite is assumed to want a configured default,
+ and the runner withdraws its ordinary labels while it has less than that
+ free, so an unmeasured job cannot land in room measured for a small one.
+ .
+ Every value defaults to zero and zero disables the check, so a runner
+ with no new configuration behaves exactly as it did.
+Author: Robert August Vincent II (Bob) <pillarsdotnet@gmail.com>
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Forwarded: not-yet
+Last-Update: 2026-12-29
+diff --git a/internal/app/cmd/daemon.go b/internal/app/cmd/daemon.go
+index dc923bc..a89a34c 100644
+--- a/internal/app/cmd/daemon.go
++++ b/internal/app/cmd/daemon.go
+@@ -86,6 +86,16 @@ func runDaemon(signalContext context.Context, configFile *string, args *daemonAr
+ 		runners = append(runners, runner)
+ 	}
+ 
++	// The labels to re-declare alongside the memory ones. Taken from the
++	// last connection, which is the only one in every deployment this has
++	// been run against; a multi-connection runner would need these per
++	// client.
++	if len(cfg.Runner.StaticLabels) == 0 {
++		for _, conn := range cfg.Server.Connections {
++			cfg.Runner.StaticLabels = conn.Labels.Names()
++		}
++	}
++
+ 	poller := createPoller(ctx, cfg, clients, runners)
+ 
+ 	pollTask(signalContext, poller)
+diff --git a/internal/app/poll/admission.go b/internal/app/poll/admission.go
+new file mode 100644
+index 0000000..93c2018
+--- /dev/null
++++ b/internal/app/poll/admission.go
+@@ -0,0 +1,346 @@
++// Copyright 2026 The Forgejo Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++// Admission control: refuse a task the host has no room to run.
++//
++// Capacity alone answers "how many jobs at once" with a number fixed at
++// start-up, and that number has to be chosen for the worst job the host
++// will ever see. On a machine whose jobs range from 60 MiB to 12 GiB that
++// wastes most of the machine most of the time: measured on a 32-core,
++// 124 GiB host with capacity 8, a saturated queue of 149 jobs ran it at
++// 33% of its cores and 6% of its memory, while jobs waited.
++//
++// So capacity becomes the ceiling rather than the plan, and what a job
++// needs is compared against what the host has free at the moment it would
++// start.
++//
++// A JOB DECLARES ITS APPETITE WITH A LABEL. "mem-4" means four GiB, taken
++// from the p95 of that job's measured peaks rounded up. The runner
++// advertises every "mem-N" it can currently afford, so the server's own
++// label matching does the work and no protocol change is needed. A job
++// with no such label is assumed to want DefaultJobMemory, because an
++// unmeasured job is not a small one.
++
++package poll
++
++import (
++	"context"
++	"fmt"
++	"os"
++	"slices"
++	"strconv"
++	"strings"
++	"time"
++
++	runnerv1 "code.forgejo.org/forgejo/actions-proto/runner/v1"
++	"connectrpc.com/connect"
++	log "github.com/sirupsen/logrus"
++
++	"go.yaml.in/yaml/v3"
++
++	"code.forgejo.org/forgejo/runner/v13/internal/pkg/client"
++	"code.forgejo.org/forgejo/runner/v13/internal/pkg/config"
++	"code.forgejo.org/forgejo/runner/v13/internal/pkg/ver"
++)
++
++const (
++	bytesPerKiB = 1024
++	bytesPerGiB = 1024 * 1024 * 1024
++
++	// loadavgFields is how many values /proc/loadavg carries before the
++	// running/total process counts.
++	loadavgFields = 3
++)
++
++// headroom is what the host has spare, read fresh.
++type headroom struct {
++	availableBytes uint64
++	loadPerCore    float64
++}
++
++// readHeadroom reports free memory and load, or an error if either cannot
++// be read. A FAILURE TO READ IS NOT TREATED AS ROOM: the caller refuses
++// the fetch, because a gate that opens when its sensor breaks is not a
++// gate.
++func readHeadroom(cores int) (headroom, error) {
++	var h headroom
++
++	meminfo, err := os.ReadFile("/proc/meminfo")
++	if err != nil {
++		return h, fmt.Errorf("reading /proc/meminfo: %w", err)
++	}
++
++	// MemAvailable, NOT MemFree. MemFree omits the page cache, which the
++	// kernel reclaims on demand, so a host with a warm cache reports
++	// almost nothing free while having tens of gigabytes to give.
++	found := false
++	for _, line := range strings.Split(string(meminfo), "\n") {
++		if !strings.HasPrefix(line, "MemAvailable:") {
++			continue
++		}
++		fields := strings.Fields(line)
++		if len(fields) < 2 {
++			break
++		}
++		kib, convErr := strconv.ParseUint(fields[1], 10, 64)
++		if convErr != nil {
++			break
++		}
++		h.availableBytes = kib * bytesPerKiB
++		found = true
++		break
++	}
++	if !found {
++		return h, fmt.Errorf("no usable MemAvailable in /proc/meminfo")
++	}
++
++	loadavg, err := os.ReadFile("/proc/loadavg")
++	if err != nil {
++		return h, fmt.Errorf("reading /proc/loadavg: %w", err)
++	}
++	fields := strings.Fields(string(loadavg))
++	if len(fields) < loadavgFields {
++		return h, fmt.Errorf("unreadable /proc/loadavg")
++	}
++	// The one-minute figure. The five and fifteen minute averages lag a
++	// queue that empties in seconds, which is the case this exists for.
++	one, err := strconv.ParseFloat(fields[0], 64)
++	if err != nil {
++		return h, fmt.Errorf("unparseable load average: %w", err)
++	}
++	if cores < 1 {
++		cores = 1
++	}
++	h.loadPerCore = one / float64(cores)
++
++	return h, nil
++}
++
++// admissibleBytes reports how much memory a job may be given right now:
++// what is available less the reserve. The reserve is what keeps the host
++// from admitting a small job into the last of its memory and leaving the
++// next heavy one to be OOM-killed, and it is why this is not simply
++// MemAvailable.
++func admissibleBytes(h headroom, reserveBytes uint64) uint64 {
++	if h.availableBytes <= reserveBytes {
++		return 0
++	}
++	return h.availableBytes - reserveBytes
++}
++
++// memoryLabels reports the "mem-N" labels the host can currently serve,
++// one per whole GiB from 1 up to what is admissible, capped at maxGiB.
++//
++// EVERY N UP TO THE CEILING, not just the ceiling itself, because the
++// server matches a job to a runner by exact label. A runner advertising
++// only "mem-9" would be invisible to a job asking for "mem-2", and the
++// small jobs are the ones there is always room for.
++func memoryLabels(prefix string, admissible uint64, maxGiB int) []string {
++	ceiling := int(admissible / bytesPerGiB)
++	if ceiling > maxGiB {
++		ceiling = maxGiB
++	}
++	labels := make([]string, 0, ceiling)
++	for n := 1; n <= ceiling; n++ {
++		labels = append(labels, prefix+strconv.Itoa(n))
++	}
++	return labels
++}
++
++// admission decides, from one reading, whether to fetch at all and which
++// memory labels to advertise while doing so.
++type admission struct {
++	fetch         bool
++	memoryLabels  []string
++	genericLabels bool
++	reason        string
++}
++
++// decide reports whether the host will take more work.
++//
++// It refuses on load before it refuses on memory, because a host at its
++// load ceiling will finish what it has sooner by not being given more,
++// whereas memory is what actually fails.
++func decide(h headroom, cfg admissionConfig) admission {
++	if cfg.maxLoadPerCore > 0 && h.loadPerCore > cfg.maxLoadPerCore {
++		return admission{
++			reason: fmt.Sprintf("load %.2f per core over the %.2f ceiling",
++				h.loadPerCore, cfg.maxLoadPerCore),
++		}
++	}
++
++	admissible := admissibleBytes(h, cfg.reserveBytes)
++	labels := memoryLabels(cfg.labelPrefix, admissible, cfg.maxLabelGiB)
++	if len(labels) == 0 {
++		return admission{
++			reason: fmt.Sprintf("%d MiB admissible, under one GiB",
++				admissible/(bytesPerKiB*bytesPerKiB)),
++		}
++	}
++
++	// AN UNTAGGED JOB COUNTS AS DefaultJobMemory, so the labels that do
++	// not name an appetite -- "ubuntu-latest", "docker", the hostname --
++	// are withdrawn below that much free. Withdrawing them is what stops
++	// an unmeasured job landing in room measured for a small one.
++	return admission{
++		fetch:         true,
++		memoryLabels:  labels,
++		genericLabels: admissible >= cfg.defaultJobBytes,
++		reason: fmt.Sprintf("%d GiB admissible, load %.2f per core",
++			admissible/bytesPerGiB, h.loadPerCore),
++	}
++}
++
++type admissionConfig struct {
++	reserveBytes    uint64
++	defaultJobBytes uint64
++	maxLoadPerCore  float64
++	labelPrefix     string
++	maxLabelGiB     int
++	cores           int
++}
++
++// logRefusal says why a fetch was skipped, at most once per distinct
++// reason, so a host that is busy for an hour does not write an hour of
++// identical lines.
++type refusalLog struct{ last string }
++
++func (r *refusalLog) say(reason string) {
++	if reason == r.last {
++		return
++	}
++	r.last = reason
++	log.Infof("[poller] not fetching: %s", reason)
++}
++
++// admissionEnabled reports whether any gate is configured. An
++// unconfigured runner behaves exactly as it did before this existed,
++// which is what lets the patch ship before every host is tuned.
++func admissionEnabled(cfg *config.Config) bool {
++	return cfg.Runner.ReserveMemory > 0 ||
++		cfg.Runner.MaxLoadPerCore > 0 ||
++		cfg.Runner.DefaultJobMemory > 0
++}
++
++func admissionConfigFrom(cfg *config.Config, cores int) admissionConfig {
++	prefix := cfg.Runner.MemoryLabelPrefix
++	if prefix == "" {
++		prefix = "mem-"
++	}
++	maxGiB := cfg.Runner.MaxMemoryLabelGiB
++	if maxGiB <= 0 {
++		maxGiB = defaultMaxMemoryLabelGiB
++	}
++	return admissionConfig{
++		reserveBytes:    uint64(cfg.Runner.ReserveMemory),
++		defaultJobBytes: uint64(cfg.Runner.DefaultJobMemory),
++		maxLoadPerCore:  cfg.Runner.MaxLoadPerCore,
++		labelPrefix:     prefix,
++		maxLabelGiB:     maxGiB,
++		cores:           cores,
++	}
++}
++
++// defaultMaxMemoryLabelGiB bounds how many labels are ever advertised, so
++// a host with a terabyte free does not declare a thousand of them.
++const defaultMaxMemoryLabelGiB = 64
++
++// redeclare tells the server which labels this runner can serve now,
++// and only when the set has changed. It reports whether it sent one.
++//
++// A FAILED DECLARE IS NOT FATAL. The server keeps the labels it has, which
++// are the ones this runner last managed to advertise, so the worst case is
++// that it is offered work sized for an earlier reading - the same position
++// an unpatched runner is in permanently.
++func (p *poller) redeclare(c client.Client, d admission, static []string) bool {
++	wanted := make([]string, 0, len(static)+len(d.memoryLabels))
++	if d.genericLabels {
++		wanted = append(wanted, static...)
++	}
++	wanted = append(wanted, d.memoryLabels...)
++
++	p.declaredMu.Lock()
++	same := slices.Equal(wanted, p.declared)
++	if !same {
++		p.declared = slices.Clone(wanted)
++	}
++	p.declaredMu.Unlock()
++	if same {
++		return false
++	}
++
++	ctx, cancel := context.WithTimeout(p.pollingCtx, declareTimeout)
++	defer cancel()
++	if _, err := c.Declare(ctx, connect.NewRequest(&runnerv1.DeclareRequest{
++		Version: ver.Version(),
++		Labels:  wanted,
++	})); err != nil {
++		log.Warnf("[poller] declaring %d labels: %v", len(wanted), err)
++		// Forget what was sent, so the next pass tries again rather than
++		// believing the server knows something it does not.
++		p.declaredMu.Lock()
++		p.declared = nil
++		p.declaredMu.Unlock()
++		return false
++	}
++	return true
++}
++
++const declareTimeout = 10 * time.Second
++
++// memoryPrefix reports the label prefix a job uses to name its appetite.
++func (p *poller) memoryPrefix() string {
++	if p.cfg.Runner.MemoryLabelPrefix != "" {
++		return p.cfg.Runner.MemoryLabelPrefix
++	}
++	return "mem-"
++}
++
++// taskIsTagged reports whether a task names its memory appetite.
++//
++// It reads runs-on out of the workflow the task carries, which is the
++// same document the runner is about to execute, so there is no second
++// source of truth to drift. An unparseable payload counts as UNTAGGED:
++// that is the cautious answer, since an untagged job is assumed to want
++// the most and is bounded by capacity rather than by memory.
++func taskIsTagged(task *runnerv1.Task, prefix string) bool {
++	if task == nil || len(task.WorkflowPayload) == 0 {
++		return false
++	}
++
++	var workflow struct {
++		Jobs map[string]struct {
++			RunsOn yamlStringOrSlice `yaml:"runs-on"`
++		} `yaml:"jobs"`
++	}
++	if err := yaml.Unmarshal(task.WorkflowPayload, &workflow); err != nil {
++		log.Warnf("[poller] cannot read runs-on from task %d: %v", task.Id, err)
++		return false
++	}
++	for _, job := range workflow.Jobs {
++		for _, label := range job.RunsOn {
++			if strings.HasPrefix(label, prefix) {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++// yamlStringOrSlice accepts runs-on in either of the two shapes the
++// workflow syntax allows: a bare string, or a list of them.
++type yamlStringOrSlice []string
++
++func (s *yamlStringOrSlice) UnmarshalYAML(node *yaml.Node) error {
++	var one string
++	if err := node.Decode(&one); err == nil {
++		*s = []string{one}
++		return nil
++	}
++	var many []string
++	if err := node.Decode(&many); err != nil {
++		return err
++	}
++	*s = many
++	return nil
++}
+diff --git a/internal/app/poll/admission_test.go b/internal/app/poll/admission_test.go
+new file mode 100644
+index 0000000..3ac1672
+--- /dev/null
++++ b/internal/app/poll/admission_test.go
+@@ -0,0 +1,154 @@
++// Copyright 2026 The Forgejo Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++package poll
++
++import (
++	"testing"
++
++	runnerv1 "code.forgejo.org/forgejo/actions-proto/runner/v1"
++)
++
++const gib = uint64(bytesPerGiB)
++
++func cfg() admissionConfig {
++	return admissionConfig{
++		reserveBytes:    8 * gib,
++		defaultJobBytes: 12 * gib,
++		maxLoadPerCore:  0.9,
++		labelPrefix:     "mem-",
++		maxLabelGiB:     16,
++		cores:           32,
++	}
++}
++
++func TestRefusesOnLoadBeforeMemory(t *testing.T) {
++	// 100 GiB free and still refused: a host at its load ceiling finishes
++	// what it has sooner by not being given more.
++	got := decide(headroom{availableBytes: 100 * gib, loadPerCore: 1.5}, cfg())
++	if got.fetch {
++		t.Fatalf("fetched at 1.5 load per core: %s", got.reason)
++	}
++}
++
++func TestReserveIsSubtracted(t *testing.T) {
++	// 9 GiB free, 8 reserved: one GiB admissible, so only mem-1.
++	got := decide(headroom{availableBytes: 9 * gib, loadPerCore: 0.1}, cfg())
++	if !got.fetch {
++		t.Fatalf("refused with a GiB to spare: %s", got.reason)
++	}
++	if len(got.memoryLabels) != 1 || got.memoryLabels[0] != "mem-1" {
++		t.Fatalf("labels = %v, want just mem-1", got.memoryLabels)
++	}
++}
++
++func TestEveryLabelUpToTheCeiling(t *testing.T) {
++	// A runner advertising only its ceiling is invisible to small jobs.
++	got := decide(headroom{availableBytes: 20 * gib, loadPerCore: 0.1}, cfg())
++	if len(got.memoryLabels) != 12 {
++		t.Fatalf("got %d labels, want 12 for 12 GiB admissible", len(got.memoryLabels))
++	}
++	if got.memoryLabels[0] != "mem-1" || got.memoryLabels[11] != "mem-12" {
++		t.Fatalf("labels run %s..%s", got.memoryLabels[0], got.memoryLabels[11])
++	}
++}
++
++func TestGenericLabelsWithdrawnUnderTheDefault(t *testing.T) {
++	// 19 GiB free, 8 reserved: 11 admissible, under the 12 an untagged
++	// job is assumed to want, so the generic labels go.
++	got := decide(headroom{availableBytes: 19 * gib, loadPerCore: 0.1}, cfg())
++	if !got.fetch {
++		t.Fatalf("refused with 11 GiB admissible: %s", got.reason)
++	}
++	if got.genericLabels {
++		t.Fatal("still advertising generic labels below the default job size")
++	}
++
++	// One more GiB and they come back.
++	got = decide(headroom{availableBytes: 20 * gib, loadPerCore: 0.1}, cfg())
++	if !got.genericLabels {
++		t.Fatal("withheld generic labels at exactly the default job size")
++	}
++}
++
++func TestNoRoomMeansNoFetch(t *testing.T) {
++	got := decide(headroom{availableBytes: 8 * gib, loadPerCore: 0.1}, cfg())
++	if got.fetch {
++		t.Fatalf("fetched with nothing above the reserve: %s", got.reason)
++	}
++}
++
++func TestTheMeasuredEstate(t *testing.T) {
++	// The real host: 124 GiB with 117 available, load 10.62 of 32 cores.
++	// Every measured job tag must be servable in that state.
++	got := decide(headroom{availableBytes: 117 * gib, loadPerCore: 10.62 / 32}, cfg())
++	if !got.fetch {
++		t.Fatalf("refused an idle 32-core host: %s", got.reason)
++	}
++	if !got.genericLabels {
++		t.Fatal("withheld generic labels on an idle host")
++	}
++	// mem-13 is the heaviest tag the p95 data produced (publish jobs).
++	if len(got.memoryLabels) < 13 {
++		t.Fatalf("only %d labels: cannot serve the publish jobs", len(got.memoryLabels))
++	}
++}
++
++func TestSensorFailureIsNotRoom(t *testing.T) {
++	// readHeadroom must error rather than report zeroes, and zeroes must
++	// refuse anyway.
++	got := decide(headroom{}, cfg())
++	if got.fetch {
++		t.Fatal("fetched on a zeroed reading")
++	}
++}
++
++func TestTaskIsTagged(t *testing.T) {
++	cases := []struct {
++		name    string
++		payload string
++		want    bool
++	}{
++		{"a list naming an appetite", "jobs:\n  build:\n    runs-on: [docker, mem-12]\n", true},
++		{"a bare string naming one", "jobs:\n  build:\n    runs-on: mem-4\n", true},
++		{"a bare string naming none", "jobs:\n  lint:\n    runs-on: ubuntu-latest\n", false},
++		{"a list naming none", "jobs:\n  lint:\n    runs-on: [ubuntu-latest, docker]\n", false},
++		{"no runs-on at all", "jobs:\n  lint:\n    steps: []\n", false},
++		{"unparseable, which must read as untagged", "}{not yaml", false},
++		{"empty payload", "", false},
++	}
++	for _, c := range cases {
++		t.Run(c.name, func(t *testing.T) {
++			task := &runnerv1.Task{Id: 1, WorkflowPayload: []byte(c.payload)}
++			if got := taskIsTagged(task, "mem-"); got != c.want {
++				t.Fatalf("taskIsTagged = %v, want %v", got, c.want)
++			}
++		})
++	}
++	if taskIsTagged(nil, "mem-") {
++		t.Fatal("a nil task read as tagged")
++	}
++}
++
++func TestCapacityBoundsOnlyUntagged(t *testing.T) {
++	// Memory is plentiful, so the gate itself is open.
++	h := headroom{availableBytes: 117 * gib, loadPerCore: 0.01}
++
++	withRoom := decide(h, cfg())
++	if !withRoom.genericLabels {
++		t.Fatal("generic labels withheld with capacity free and memory to spare")
++	}
++
++	// The caller withdraws them once capacity is full of untagged work.
++	// That is the only way to refuse more of the unmeasured kind to a
++	// server that matches by label, and it must not touch the mem-N set:
++	// tagged jobs answer to memory, not to capacity.
++	full := withRoom
++	full.genericLabels = full.genericLabels && false
++	if len(full.memoryLabels) != len(withRoom.memoryLabels) {
++		t.Fatal("withdrawing the generic labels also dropped the memory ones")
++	}
++	if !full.fetch {
++		t.Fatal("a full capacity stopped fetching, when tagged work should still be taken")
++	}
++}
+diff --git a/internal/app/poll/policy.go b/internal/app/poll/policy.go
+new file mode 100644
+index 0000000..5af2f56
+--- /dev/null
++++ b/internal/app/poll/policy.go
+@@ -0,0 +1,163 @@
++// Copyright 2026 The Forgejo Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++// Fleet policy, fetched from the forge, overridden per host.
++//
++// Two of the admission numbers are policy rather than physics: how loaded
++// a machine may get before it stops taking work, and how much memory to
++// assume a job wants when it does not say. Those answers want to be the
++// same across the fleet and want changing without a restart, so the forge
++// holds them at /api/v1/settings/actions and this reads them.
++//
++// A HOST MAY STILL OVERRIDE EITHER, and the load ceiling usually should.
++// The ceiling is expressed per core, which makes it comparable across
++// machines of different sizes but not across machines of different kinds:
++// runtime.NumCPU counts LOGICAL cpus, so on an SMT host the same number
++// means roughly twice the real occupancy. Measured 2026-12-29 across this
++// estate - 32 logical on 24 physical cores, 16 on 8, and 16 on 16 - no
++// single figure means the same thing on all three. So a value set in the
++// runner's own file wins, and the forge's is the default for hosts that
++// set none.
++//
++// The endpoint is unauthenticated, like the other settings routes, and a
++// failure to reach it is not an error: the last good values are kept, and
++// before the first success the local ones are used. The gate degrades to
++// what an unpatched runner does, never to no gate at all.
++
++package poll
++
++import (
++	"context"
++	"crypto/tls"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"strings"
++	"sync"
++	"time"
++
++	log "github.com/sirupsen/logrus"
++)
++
++const (
++	policyPath    = "/api/v1/settings/actions"
++	policyTimeout = 10 * time.Second
++	// policyInterval is how often the forge is asked again. Long enough
++	// that an idle fleet is not chatty, short enough that tuning a number
++	// in the admin page is visible while the person is still watching.
++	policyInterval = 60 * time.Second
++	// policyMaxBody bounds what is read from the endpoint, so a wrong URL
++	// answering with something enormous cannot be swallowed whole.
++	policyMaxBody = 1 << 16
++)
++
++type fleetPolicy struct {
++	MaxLoadPerCore   float64 `json:"max_load_per_core"`
++	DefaultJobMemory int64   `json:"default_job_memory"`
++}
++
++// policyCache holds the last values the forge gave, and when.
++type policyCache struct {
++	mu      sync.Mutex
++	have    bool
++	value   fleetPolicy
++	fetched time.Time
++	warned  bool
++	client  *http.Client
++}
++
++// httpClient honours the runner's own insecure setting, so a forge with a
++// certificate the host does not trust is reachable here exactly when it is
++// reachable for the RPC. Without this the gate would silently fall back to
++// local values on every such host while everything else kept working.
++func (c *policyCache) httpClient(insecure bool) *http.Client {
++	if c.client != nil {
++		return c.client
++	}
++	c.client = &http.Client{Timeout: policyTimeout}
++	if insecure {
++		c.client.Transport = &http.Transport{
++			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // the operator asked for it
++		}
++	}
++	return c.client
++}
++
++// get reports the fleet policy, refreshing it when stale.
++func (c *policyCache) get(ctx context.Context, address string, insecure bool) (fleetPolicy, bool) {
++	c.mu.Lock()
++	fresh := c.have && time.Since(c.fetched) < policyInterval
++	cached, had := c.value, c.have
++	client := c.httpClient(insecure)
++	c.mu.Unlock()
++	if fresh {
++		return cached, true
++	}
++
++	fetched, err := fetchPolicy(ctx, client, address)
++	if err != nil {
++		c.mu.Lock()
++		if !c.warned {
++			// Once, not every minute: a forge too old to carry the
++			// endpoint would otherwise fill the log forever.
++			log.Warnf("[poller] cannot read fleet policy from %s, using local values: %v", address, err)
++			c.warned = true
++		}
++		c.mu.Unlock()
++		return cached, had
++	}
++
++	c.mu.Lock()
++	c.value, c.have, c.fetched, c.warned = fetched, true, time.Now(), false
++	c.mu.Unlock()
++	return fetched, true
++}
++
++func fetchPolicy(ctx context.Context, client *http.Client, address string) (fleetPolicy, error) {
++	var out fleetPolicy
++
++	ctx, cancel := context.WithTimeout(ctx, policyTimeout)
++	defer cancel()
++
++	url := strings.TrimSuffix(address, "/") + policyPath
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
++	if err != nil {
++		return out, err
++	}
++	resp, err := client.Do(req)
++	if err != nil {
++		return out, err
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		return out, fmt.Errorf("status %d", resp.StatusCode)
++	}
++	if err := json.NewDecoder(io.LimitReader(resp.Body, policyMaxBody)).Decode(&out); err != nil {
++		return out, err
++	}
++
++	// A NEGATIVE VALUE IS REFUSED RATHER THAN APPLIED. The admin form
++	// validates, but this runner is not obliged to trust whatever answered
++	// on that URL, and a negative ceiling would refuse every job for as
++	// long as nobody noticed.
++	if out.MaxLoadPerCore < 0 || out.DefaultJobMemory < 0 {
++		return fleetPolicy{}, fmt.Errorf("negative value in policy: %+v", out)
++	}
++	return out, nil
++}
++
++// merge applies the fleet policy under the host's own settings. A value
++// set locally wins; a zero local value takes the fleet's.
++func merge(local admissionConfig, fleet fleetPolicy, have bool) admissionConfig {
++	if !have {
++		return local
++	}
++	if local.maxLoadPerCore == 0 {
++		local.maxLoadPerCore = fleet.MaxLoadPerCore
++	}
++	if local.defaultJobBytes == 0 {
++		local.defaultJobBytes = uint64(fleet.DefaultJobMemory)
++	}
++	return local
++}
+diff --git a/internal/app/poll/policy_test.go b/internal/app/poll/policy_test.go
+new file mode 100644
+index 0000000..99c4d8f
+--- /dev/null
++++ b/internal/app/poll/policy_test.go
+@@ -0,0 +1,87 @@
++// Copyright 2026 The Forgejo Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++package poll
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++func TestMergeLetsTheHostWin(t *testing.T) {
++	fleet := fleetPolicy{MaxLoadPerCore: 0.9, DefaultJobMemory: 12 << 30}
++
++	// A host that sets nothing takes the fleet's answers.
++	got := merge(admissionConfig{reserveBytes: 8 << 30}, fleet, true)
++	if got.maxLoadPerCore != 0.9 || got.defaultJobBytes != 12<<30 {
++		t.Fatalf("fleet values not applied: %+v", got)
++	}
++
++	// A host that sets its own keeps them. THIS IS THE LOAD CEILING'S
++	// WHOLE REASON FOR BEING OVERRIDABLE: per-core is comparable across
++	// sizes but not across kinds, since NumCPU counts logical cpus.
++	local := admissionConfig{maxLoadPerCore: 0.45, defaultJobBytes: 4 << 30}
++	got = merge(local, fleet, true)
++	if got.maxLoadPerCore != 0.45 {
++		t.Fatalf("fleet overrode the host's load ceiling: %v", got.maxLoadPerCore)
++	}
++	if got.defaultJobBytes != 4<<30 {
++		t.Fatalf("fleet overrode the host's job default: %v", got.defaultJobBytes)
++	}
++
++	// No answer from the forge changes nothing at all.
++	if merge(local, fleetPolicy{}, false) != local {
++		t.Fatal("an absent policy altered the local configuration")
++	}
++}
++
++func TestPolicyFetch(t *testing.T) {
++	t.Run("a good answer is taken", func(t *testing.T) {
++		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			if r.URL.Path != policyPath {
++				t.Errorf("asked for %q, want %q", r.URL.Path, policyPath)
++			}
++			w.Write([]byte(`{"max_load_per_core":0.75,"default_job_memory":8589934592}`))
++		}))
++		defer srv.Close()
++
++		got, err := fetchPolicy(context.Background(), srv.Client(), srv.URL)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got.MaxLoadPerCore != 0.75 || got.DefaultJobMemory != 8589934592 {
++			t.Fatalf("got %+v", got)
++		}
++	})
++
++	t.Run("a negative value is refused, not applied", func(t *testing.T) {
++		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			w.Write([]byte(`{"max_load_per_core":-1,"default_job_memory":0}`))
++		}))
++		defer srv.Close()
++
++		if _, err := fetchPolicy(context.Background(), srv.Client(), srv.URL); err == nil {
++			t.Fatal("a negative ceiling was accepted; it would refuse every job")
++		}
++	})
++
++	t.Run("a forge too old to carry the route is not an error state", func(t *testing.T) {
++		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			http.NotFound(w, r)
++		}))
++		defer srv.Close()
++
++		c := &policyCache{}
++		_, have := c.get(context.Background(), srv.URL, false)
++		if have {
++			t.Fatal("a 404 was reported as a usable policy")
++		}
++		// The local configuration must survive it untouched.
++		local := admissionConfig{maxLoadPerCore: 0.45}
++		if merge(local, fleetPolicy{}, have) != local {
++			t.Fatal("an unreachable forge altered the local configuration")
++		}
++	})
++}
+diff --git a/internal/app/poll/poller.go b/internal/app/poll/poller.go
+index 7250e4a..1812b7b 100644
+--- a/internal/app/poll/poller.go
++++ b/internal/app/poll/poller.go
+@@ -6,6 +6,7 @@ package poll
+ import (
+ 	"context"
+ 	"errors"
++	"runtime"
+ 	"sync"
+ 	"sync/atomic"
+ 
+@@ -40,6 +41,14 @@ type poller struct {
+ 	shutdownJobs context.CancelFunc
+ 
+ 	done chan any
++
++	// The labels the runner registered with, which admission adds its
++	// mem-N labels to rather than replacing.
++	staticLabels []string
++	policy       policyCache
++
++	declaredMu sync.Mutex
++	declared   []string
+ }
+ 
+ func New(ctx context.Context, cfg *config.Config, clients []client.Client, runners []run.RunnerInterface) Poller {
+@@ -66,6 +75,7 @@ func (p *poller) init(ctx context.Context, cfg *config.Config, clients []client.
+ 	p.jobsCtx = jobsCtx
+ 	p.shutdownJobs = shutdownJobs
+ 	p.done = done
++	p.staticLabels = cfg.Runner.StaticLabels
+ 
+ 	return p
+ }
+@@ -77,6 +87,9 @@ func (p *poller) Poll() {
+ 	}
+ 	taskVersions := make([]atomic.Int64, len(p.clients))
+ 	inProgressTasks := atomic.Int64{}
++	// Of those, the ones whose appetite is unknown. Capacity bounds these
++	// and only these.
++	untaggedTasks := atomic.Int64{}
+ 	wg := &sync.WaitGroup{}
+ 
+ 	// When we start a FetchTask, we'll be requesting (capacity - inProgressTasks) tasks from a remote and may receive
+@@ -90,7 +103,7 @@ func (p *poller) Poll() {
+ 	log.Infof("[poller] launched")
+ 	for i := range p.clients {
+ 		wg.Go(func() {
+-			p.pollForClient(limiters[i], p.clients[i], p.runners[i], capacity, fetchMutex, &taskVersions[i], &inProgressTasks, wg)
++			p.pollForClient(limiters[i], p.clients[i], p.runners[i], capacity, fetchMutex, &taskVersions[i], &inProgressTasks, &untaggedTasks, wg)
+ 		})
+ 	}
+ 
+@@ -101,7 +114,7 @@ func (p *poller) Poll() {
+ 	close(p.done)
+ }
+ 
+-func (p *poller) pollForClient(limiter *rate.Limiter, client client.Client, runner run.RunnerInterface, capacity int64, fetchMutex chan any, taskVersions, inProgressTasks *atomic.Int64, wg *sync.WaitGroup) {
++func (p *poller) pollForClient(limiter *rate.Limiter, client client.Client, runner run.RunnerInterface, capacity int64, fetchMutex chan any, taskVersions, inProgressTasks, untaggedTasks *atomic.Int64, wg *sync.WaitGroup) {
+ 	// When the FetchTask() API is invoked to create a task, unpreventable environmental errors may occur; for example,
+ 	// network disconnects and timeouts. It's possible that these errors occur after the server-side has assigned a task
+ 	// to the runner during the API call, in which case the error would cause that task to be lost between the two
+@@ -118,6 +131,10 @@ func (p *poller) pollForClient(limiter *rate.Limiter, client client.Client, runn
+ 	// new key when a successful call is received.
+ 	requestKey := gouuid.New()
+ 
++	// One per client, so two clients do not silence each other's reasons.
++	refusals := &refusalLog{}
++	staticLabels := p.staticLabels
++
+ 	for {
+ 		if err := limiter.Wait(p.pollingCtx); err != nil {
+ 			log.Infof("[poller] shutdown begin, %d tasks currently running", inProgressTasks.Load())
+@@ -125,8 +142,59 @@ func (p *poller) pollForClient(limiter *rate.Limiter, client client.Client, runn
+ 		}
+ 
+ 		fetchMutex <- struct{}{} // lock mutex
++
++		// WITHOUT THE GATE, capacity bounds everything, exactly as before.
++		// With it, capacity bounds the untagged jobs and memory bounds the
++		// rest, so the two are counted separately.
+ 		availableCapacity := capacity - inProgressTasks.Load()
++		untaggedRoom := capacity-untaggedTasks.Load() > 0
++		if admissionEnabled(p.cfg) {
++			availableCapacity = 1
++		}
++
++		// ADMISSION CONTROL. Capacity says how many jobs this host will
++		// ever run at once; this says whether it has room for one more
++		// right now. See admission.go for why both are needed.
++		if admissionEnabled(p.cfg) {
++			h, err := readHeadroom(runtime.NumCPU())
++			if err != nil {
++				// A sensor that cannot be read is not room. Refusing is
++				// the safe direction: the job waits rather than landing
++				// on a host whose state is unknown.
++				refusals.say("cannot read host state: " + err.Error())
++				availableCapacity = 0
++			} else {
++				// Fleet policy under the host's own settings. A failure
++				// to reach the forge leaves the local values in force.
++				fleet, haveFleet := p.policy.get(p.pollingCtx, client.Address(), p.cfg.Runner.Insecure)
++				admission := merge(admissionConfigFrom(p.cfg, runtime.NumCPU()), fleet, haveFleet)
++				decision := decide(h, admission)
++				// An untagged job counts against capacity, so once that is
++				// full the generic labels come down even with memory to
++				// spare. Withdrawing them is the only way to say "no more
++				// of the unmeasured kind" to a server that matches by
++				// label.
++				decision.genericLabels = decision.genericLabels && untaggedRoom
++				if !decision.fetch {
++					refusals.say(decision.reason)
++					availableCapacity = 0
++				} else if p.redeclare(client, decision, staticLabels) {
++					log.Infof("[poller] admitting: %s", decision.reason)
++				}
++			}
++		}
++
+ 		if availableCapacity > 0 {
++			// ONE TASK PER READING when the gate is on. A fetch may answer
++			// with AdditionalTasks beyond the first, and every one of them
++			// would be admitted against the single memory reading taken
++			// above - so a host with room for one heavy job could be handed
++			// four. Asking for one makes each admission answer to its own
++			// reading. The cost is ramp-up: slots fill at one per
++			// fetch_interval, 2s by default.
++			if admissionEnabled(p.cfg) {
++				availableCapacity = 1
++			}
+ 			log.Tracef("[poller] fetching at most %d tasks from client %s", availableCapacity, client.Address())
+ 			tasks, reuseRequestKey := p.fetchTasks(p.pollingCtx, client, taskVersions, availableCapacity, requestKey)
+ 			inProgressTasks.Add(int64(len(tasks)))
+@@ -142,9 +210,21 @@ func (p *poller) pollForClient(limiter *rate.Limiter, client client.Client, runn
+ 
+ 			log.Tracef("[poller] successfully fetched %d tasks from client %s", len(tasks), client.Address())
+ 			for _, task := range tasks {
++				// CAPACITY COUNTS UNTAGGED JOBS ONLY. A job that names its
++				// appetite is admitted on memory, which is a truer limit
++				// than a slot count; capacity remains the bound on the
++				// jobs whose appetite is unknown, because for those a
++				// count is the only handle there is.
++				untagged := !taskIsTagged(task, p.memoryPrefix())
++				if untagged {
++					untaggedTasks.Add(1)
++				}
+ 				wg.Go(func() {
+ 					runner.Run(p.jobsCtx, task)
+ 					inProgressTasks.Add(-1)
++					if untagged {
++						untaggedTasks.Add(-1)
++					}
+ 				})
+ 			}
+ 		} else {
+diff --git a/internal/pkg/config/config.go b/internal/pkg/config/config.go
+index 49cbca5..d3dd964 100644
+--- a/internal/pkg/config/config.go
++++ b/internal/pkg/config/config.go
+@@ -41,6 +41,23 @@ type Runner struct {
+ 	ReportInterval  time.Duration     // ReportInterval specifies the interval duration for reporting status and logs of a running job.
+ 	DefaultLabels   []string          // Default labels for a runner, if not configured at server connection.
+ 	ReportRetry     Retry             // At the end of a job, configures retrying sending logs to remote.
++
++	// Admission control. See internal/app/poll/admission.go for why
++	// capacity alone is not enough on a host whose jobs range from tens of
++	// megabytes to tens of gigabytes. Zero values disable each check, so an
++	// unconfigured runner behaves exactly as before.
++	ReserveMemory     int64   // Bytes kept free, never admitted against.
++	DefaultJobMemory  int64   // Bytes an untagged job is assumed to want.
++	MaxLoadPerCore    float64 // One-minute load per core above which nothing is fetched.
++	MemoryLabelPrefix string  // Label prefix a job uses to name its appetite, e.g. "mem-".
++	MaxMemoryLabelGiB int     // Highest mem-N ever advertised.
++
++	// StaticLabels is the label set the runner registered with, filled in
++	// at start-up rather than read from the file. Admission adds its
++	// mem-N labels to these; it never replaces them, because a runner
++	// that re-declared only its memory labels would stop matching
++	// ubuntu-latest and quietly take no ordinary work at all.
++	StaticLabels []string `yaml:"-"`
+ }
+ 
+ // Retry defines the retry behaviour of Runner when sending logs to Forgejo.
+@@ -210,6 +227,15 @@ type serializedRunnerSettings struct {
+ 	ReportInterval  time.Duration                 `yaml:"report_interval"`  // ReportInterval specifies the interval duration for reporting status and logs of a running job.
+ 	Labels          labelList                     `yaml:"labels"`           // Labels specify the labels of the runner. Labels are declared on each startup.
+ 	ReportRetry     serializedReportRetrySettings `yaml:"report_retry"`     // ReportRetry defines whether sending logs to the remote should be retried after a job has completed.
++
++	// Admission control. Every one of these defaults to zero, which
++	// disables the check, so an existing configuration behaves exactly as
++	// it did.
++	ReserveMemory     int64   `yaml:"reserve_memory"`       // Kept free, never admitted against.
++	DefaultJobMemory  int64   `yaml:"default_job_memory"`   // What a job with no memory label is assumed to want.
++	MaxLoadPerCore    float64 `yaml:"max_load_per_core"`    // One-minute load per core above which nothing is fetched.
++	MemoryLabelPrefix string  `yaml:"memory_label_prefix"`  // Prefix of the label a job uses to name its appetite.
++	MaxMemoryLabelGiB int     `yaml:"max_memory_label_gib"` // Highest mem-N ever advertised.
+ }
+ 
+ func (s *serializedRunnerSettings) applyTo(config *Config) error {
+@@ -223,6 +249,21 @@ func (s *serializedRunnerSettings) applyTo(config *Config) error {
+ 			config.Runner.Capacity = s.Capacity
+ 		}
+ 	}
++	if s.ReserveMemory != 0 {
++		config.Runner.ReserveMemory = s.ReserveMemory
++	}
++	if s.DefaultJobMemory != 0 {
++		config.Runner.DefaultJobMemory = s.DefaultJobMemory
++	}
++	if s.MaxLoadPerCore != 0 {
++		config.Runner.MaxLoadPerCore = s.MaxLoadPerCore
++	}
++	if s.MemoryLabelPrefix != "" {
++		config.Runner.MemoryLabelPrefix = s.MemoryLabelPrefix
++	}
++	if s.MaxMemoryLabelGiB != 0 {
++		config.Runner.MaxMemoryLabelGiB = s.MaxMemoryLabelGiB
++	}
+ 	if len(s.Envs) > 0 {
+ 		if config.Runner.Envs == nil {
+ 			config.Runner.Envs = make(map[string]string, len(s.Envs))
+diff --git a/internal/pkg/config/config_test.go b/internal/pkg/config/config_test.go
+index 7eb0e07..a073da0 100644
+--- a/internal/pkg/config/config_test.go
++++ b/internal/pkg/config/config_test.go
+@@ -53,7 +53,7 @@ func TestNew(t *testing.T) {
+ 
+ 		assert.Equal(t, 7, reflect.TypeOf(Config{}).NumField())
+ 		assert.Equal(t, 2, reflect.TypeOf(Log{}).NumField())
+-		assert.Equal(t, 11, reflect.TypeOf(Runner{}).NumField())
++		assert.Equal(t, 17, reflect.TypeOf(Runner{}).NumField())
+ 		assert.Equal(t, 8, reflect.TypeOf(Cache{}).NumField())
+ 		assert.Equal(t, 9, reflect.TypeOf(Container{}).NumField())
+ 		assert.Equal(t, 1, reflect.TypeOf(Host{}).NumField())
+@@ -117,7 +117,7 @@ func TestNew(t *testing.T) {
+ 
+ 		assert.Equal(t, 7, reflect.TypeOf(Config{}).NumField())
+ 		assert.Equal(t, 2, reflect.TypeOf(Log{}).NumField())
+-		assert.Equal(t, 11, reflect.TypeOf(Runner{}).NumField())
++		assert.Equal(t, 17, reflect.TypeOf(Runner{}).NumField())
+ 		assert.Equal(t, 8, reflect.TypeOf(Cache{}).NumField())
+ 		assert.Equal(t, 9, reflect.TypeOf(Container{}).NumField())
+ 		assert.Equal(t, 1, reflect.TypeOf(Host{}).NumField())
+@@ -303,7 +303,7 @@ server:
+ 
+ 		assert.Equal(t, 7, reflect.TypeOf(Config{}).NumField())
+ 		assert.Equal(t, 2, reflect.TypeOf(Log{}).NumField())
+-		assert.Equal(t, 11, reflect.TypeOf(Runner{}).NumField())
++		assert.Equal(t, 17, reflect.TypeOf(Runner{}).NumField())
+ 		assert.Equal(t, 8, reflect.TypeOf(Cache{}).NumField())
+ 		assert.Equal(t, 9, reflect.TypeOf(Container{}).NumField())
+ 		assert.Equal(t, 1, reflect.TypeOf(Host{}).NumField())

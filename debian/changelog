@@ -1,3 +1,32 @@
+forgejo-runner (13.3.0-2) unstable; urgency=medium
+
+  * Build from upstream source rather than repacking the release binary.
+    The runner now carries an admission-control patch, and a patched binary
+    cannot be one upstream signed, so the repack had nothing left to do.
+    debian/orig-source.sh clones the commit pinned in debian/upstream-source
+    and vendors the module graph into the orig, so the build itself reaches
+    no network.
+  * THE OPENPGP CHAIN OVER THE ARTEFACT IS GONE. Upstream signs release
+    binaries but not tags or commits -- v13.3.0 is a lightweight tag on an
+    unsigned commit -- so there is no signature over the tree to verify. The
+    pinned commit hash replaces it, and debian/watch still verifies
+    upstream's signature at the point a new version is reported.
+  * Admit a job only when the host has room for it. The runner reads
+    MemAvailable and the load average, subtracts a reserve, and advertises
+    one mem-N label per gibibyte it can afford, so the forge matches it only
+    with jobs that fit. Withdrawing those labels is how it refuses work.
+  * Every admission value defaults to zero and zero disables the check, so a
+    runner with no new configuration behaves exactly as before. The build
+    asserts the patch is present rather than trusting that, since a dropped
+    patch would otherwise pass every other check.
+  * The binary reports the full package version, not the upstream version.
+    A runner carrying a patch must not answer "v13.3.0" to --version, which
+    is how anyone would check what is running. The patch lives in the Debian
+    revision, where a packaging change belongs, so the upstream version and
+    the orig tarball stay exactly upstream's.
+
+ -- Robert August Vincent II (Bob) <pillarsdotnet@gmail.com>  Tue, 29 Dec 2026 17:05:00 -0500
+
 forgejo-runner (13.3.0-1) unstable; urgency=medium
 
   * Independent packaging of the upstream release binary, replacing both the

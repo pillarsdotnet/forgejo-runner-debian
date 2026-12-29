@@ -9,6 +9,7 @@ Section: devel
 Maintainer: Robert August Vincent II <pillarsdotnet@gmail.com>
 Build-Depends:
  debhelper-compat (= 13),
+ golang-go (>= 2:1.26~),
  help2man,
 Standards-Version: 4.7.4
 Homepage: https://code.forgejo.org/forgejo/runner

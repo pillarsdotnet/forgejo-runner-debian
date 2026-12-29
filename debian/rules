@@ -1,30 +1,36 @@
 #!/usr/bin/make -f
 #
-# A binary repack. forgejo-runner is Go and upstream publishes a statically
-# linked binary per target, so this packages that rather than rebuilding it.
-# Rebuilding would mean a Go toolchain and the module graph of act, Gitea's
-# act_runner and Forgejo's fork of both, to arrive at bytes upstream already
-# signs.
+# A source build. Until 2026-12-29 this packaged upstream's signed release
+# binary, which was right while the binary was wanted unchanged. It is not:
+# the runner now carries an admission-control change (debian/patches), and a
+# patched binary cannot be one upstream signed.
 #
-# NOTHING IS DOWNLOADED AT BUILD TIME. debian/orig-source.sh fetches the
-# binary, verifies UPSTREAM'S OPENPGP SIGNATURE over it against the key pinned
-# in debian/upstream/signing-key.asc, and assembles the orig tarball - once,
-# beforehand. A rules file that fetched from the network could not build in an
-# isolated chroot and would have nothing to verify against.
+# NOTHING IS DOWNLOADED AT BUILD TIME. debian/orig-source.sh clones upstream
+# at the commit pinned in debian/upstream-source and vendors the whole module
+# graph into the orig tarball, so the build runs with GOFLAGS=-mod=vendor and
+# GOPROXY=off and an isolated chroot is enough.
 #
-# TWO CHECKSUM FILES, as in the uv and yq-go packages and for the same reason:
-#
-#   debian/upstream/checksums      upstream's own published sum, naming the
-#                                  asset as upstream names it. The record of
-#                                  what was attested.
-#
-#   debian/upstream/binary-sha256  the sum of the binary as it sits in the
-#                                  orig tarball, which is what this file can
-#                                  still check after dpkg-source has unpacked
-#                                  it and the tarball is gone.
+# THE BINARY REPORTS THE FULL PACKAGE VERSION, revision included, not the
+# upstream version. A runner carrying a patch must not answer "v13.3.0" to
+# --version: that is how anyone would check what is running, and it is the
+# one place the difference has to show. The patch itself lives in the Debian
+# revision, where a packaging change belongs, so the orig tarball stays
+# exactly upstream's.
 
 include /usr/share/dpkg/architecture.mk
 include /usr/share/dpkg/pkg-info.mk
+
+export GOFLAGS = -mod=vendor
+export GOPROXY = off
+export GOTOOLCHAIN = local
+# Build and module caches inside the tree: the builder's HOME may be
+# unwritable under Rules-Requires-Root: no, and a cache outside the build
+# directory would also leak state between builds.
+export GOCACHE = $(CURDIR)/debian/.gocache
+export GOMODCACHE = $(CURDIR)/debian/.gomodcache
+
+VERSION_PKG = code.forgejo.org/forgejo/runner/v13/internal/pkg/ver.version
+GO_LDFLAGS = -s -w -X "$(VERSION_PKG)=v$(DEB_VERSION)"
 
 %:
 	dh $@
@@ -32,11 +38,10 @@ include /usr/share/dpkg/pkg-info.mk
 override_dh_auto_configure:
 
 override_dh_auto_build:
-	sha256sum --check --strict debian/upstream/binary-sha256
-	mkdir -p debian/staged
-	# Installed under the plain command name: the orig carries the asset
-	# with its target triple, which is not a command anybody types.
-	install -m 0755 forgejo-runner-linux-amd64 debian/staged/forgejo-runner
+	mkdir -p debian/staged $(GOCACHE) $(GOMODCACHE)
+	go build -trimpath -buildmode=pie \
+	    -ldflags '$(GO_LDFLAGS)' \
+	    -o debian/staged/forgejo-runner .
 	# cobra generates these and upstream ships none. powershell is offered
 	# too and is not packaged: nothing in this estate reads it.
 	for shell in bash zsh fish; do \
@@ -62,13 +67,16 @@ override_dh_auto_install:
 	    debian/forgejo-runner/usr/share/fish/vendor_completions.d/forgejo-runner.fish
 
 override_dh_auto_test:
-	# THAT THE PACKAGED BINARY IS THE VERSION THIS PACKAGE CLAIMS, which is
-	# the failure the version in debian/changelog cannot catch by itself: a
-	# stale orig tarball builds and installs perfectly well under a new
-	# version number.
+	# Upstream's own tests for the packages this patch touches. Not the
+	# whole suite: much of it wants a docker daemon and a forge, neither of
+	# which a build chroot has.
+	go test ./internal/pkg/config/... ./internal/app/poll/...
+	# THAT THE BUILT BINARY IS THE VERSION THIS PACKAGE CLAIMS, which the
+	# version in debian/changelog cannot catch by itself: a stale tree
+	# builds and installs perfectly well under a new version number.
 	test "$$(./debian/staged/forgejo-runner --version)" \
-	    = "forgejo-runner version v$(DEB_VERSION_UPSTREAM)" \
-	    || { echo "the binary is not v$(DEB_VERSION_UPSTREAM)" >&2; \
+	    = "forgejo-runner version v$(DEB_VERSION)" \
+	    || { echo "the binary is not v$(DEB_VERSION)" >&2; \
 	         ./debian/staged/forgejo-runner --version >&2; exit 1; }
 	# And that it does something, rather than only printing a version.
 	# generate-config exercises the config layer the daemon reads.
@@ -77,16 +85,26 @@ override_dh_auto_test:
 	    grep -qE "^$$key:" debian/staged/selftest.yaml \
 	        || { echo "generated config has no $$key section" >&2; exit 1; }; \
 	done
+	# AND THAT THE PATCH IS ACTUALLY IN THE BINARY. Every admission value
+	# defaults to zero and zero disables the gate, so a build that dropped
+	# the patch would pass every check above. The generated config carries
+	# the new keys only if the patch is present.
+	for key in reserve_memory default_job_memory max_load_per_core; do \
+	    grep -q "$$key" debian/staged/selftest.yaml \
+	        || { echo "admission patch missing from the binary: no $$key" >&2; \
+	             exit 1; }; \
+	done
 
 override_dh_auto_clean:
 	dh_auto_clean
-	rm -rf debian/staged
+	go clean -cache -modcache 2>/dev/null || true
+	rm -rf debian/staged debian/.gocache debian/.gomodcache
 
-# Statically linked: nothing dynamic to scan, and leaving this on would leave
+# Statically linked apart from libc: leaving this on would leave
 # $${shlibs:Depends} unresolved and emit an empty Depends field.
 override_dh_shlibdeps:
+	dh_shlibdeps -- --ignore-missing-info
 
-# Upstream ships it stripped already - measured 2026-12-03, "file" reports
-# "statically linked ... stripped". Running dh_strip would also produce an
-# empty dbgsym package.
+# Built with -s -w, so there is nothing to strip and dh_strip would produce
+# an empty dbgsym package.
 override_dh_strip:

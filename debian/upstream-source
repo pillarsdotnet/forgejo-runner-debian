@@ -1,0 +1,41 @@
+# The source this package builds: upstream's own tree, at an immutable
+# commit, with this estate's changes carried as quilt patches beside it.
+#
+# IT WAS A BINARY REPACK UNTIL 2026-12-29. Upstream publishes a signed,
+# statically linked binary per target and this package installed that, which
+# was the right answer while the binary was wanted unchanged. It is no longer:
+# the runner now carries an admission-control change (debian/patches), and a
+# patched binary cannot be one upstream signed. Building from source is what
+# makes the change possible to ship at all.
+#
+# PINNED BY COMMIT, NOT BY TAG ALONE. A tag is a mutable pointer; the commit
+# is the thing. Both are recorded so a reader can see which release this is
+# meant to be and a build can prove it got that exact tree. The same reasoning
+# as the nodejs package next door, which pins upstream by commit hash rather
+# than a mutable tag.
+#
+# THE OPENPGP CHAIN IS LOST, AND THAT IS A REAL COST OF THIS CHANGE.
+# Upstream signs its release BINARIES with the Forgejo release key, and the
+# old binary repack verified that signature. It does not sign tags or
+# commits - measured 2026-12-29: v13.3.0 is a lightweight tag on an unsigned
+# commit - so building from source means there is no signature over the tree
+# to check. Nothing recovers it; a signature over bytes upstream published
+# says nothing about a tree, and a build from that tree is not those bytes.
+#
+# WHAT REPLACES IT is the commit hash recorded below, reviewed once and
+# immutable thereafter, fetched over TLS from the canonical host. That is
+# weaker than a signature against a pinned key and stronger than a tag.
+# debian/watch still carries pgpsigurlmangle, so "uscan --report" verifies
+# upstream's signature over the new release binary before anyone decides to
+# take a new version - the check survives at the point a version ENTERS, and
+# is gone at the point it is built.
+#
+# NOTHING IS DOWNLOADED AT BUILD TIME. debian/orig-source.sh clones this
+# once, vendors the Go module graph into the tarball, and the build runs with
+# GOFLAGS=-mod=vendor and GOPROXY=off so an isolated chroot is enough. A
+# rules file that fetched modules could not build offline and would be
+# trusting the network for its dependency graph.
+url https://code.forgejo.org/forgejo/runner.git
+ref refs/tags/v13.3.0
+commit 141cae9de4e13c32c489d99b94bdffa38ca0a431
+upstream 13.3.0
