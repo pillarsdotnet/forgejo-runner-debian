@@ -22,7 +22,6 @@ Description: admit a job only when the host has room for it
 Author: Robert August Vincent II (Bob) <pillarsdotnet@gmail.com>
 Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
 Forwarded: not-yet
-Last-Update: 2026-12-29
 diff --git a/internal/app/cmd/daemon.go b/internal/app/cmd/daemon.go
 index dc923bc..a89a34c 100644
 --- a/internal/app/cmd/daemon.go
@@ -974,6 +973,35 @@ index 7250e4a..1812b7b 100644
  				})
  			}
  		} else {
+diff --git a/internal/pkg/config/config.example.yaml b/internal/pkg/config/config.example.yaml
+index 07dfd62..2e647fb 100644
+--- a/internal/pkg/config/config.example.yaml
++++ b/internal/pkg/config/config.example.yaml
+@@ -22,7 +22,24 @@ runner:
+   # Where to store the registration result.
+   file: .runner
+   # Execute how many tasks concurrently at the same time.
++  # Where admission control is enabled below, this bounds only the jobs
++  # that declare no memory requirement; the rest are admitted on memory.
+   capacity: 1
++  # Admission control. Each of these defaults to 0, and 0 disables that
++  # check, so leaving them out behaves exactly as earlier versions did.
++  # Memory kept free and never admitted against, in bytes.
++  reserve_memory: 0
++  # What a job that declares no memory requirement is assumed to want, in
++  # bytes. While less than this is free, the runner withdraws its ordinary
++  # labels, so such a job cannot land in room measured for a smaller one.
++  default_job_memory: 0
++  # One-minute load average per core above which no job is accepted.
++  max_load_per_core: 0
++  # The prefix a job uses to declare how much memory it needs, and that the
++  # runner advertises one label per gibibyte it can currently afford.
++  memory_label_prefix: "mem-"
++  # The highest such label ever advertised.
++  max_memory_label_gib: 64
+   # Extra environment variables to run jobs.
+   envs:
+     A_TEST_ENV_NAME_1: a_test_env_value_1
 diff --git a/internal/pkg/config/config.go b/internal/pkg/config/config.go
 index 49cbca5..d3dd964 100644
 --- a/internal/pkg/config/config.go
