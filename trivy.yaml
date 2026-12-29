@@ -34,6 +34,21 @@ scan:
   scanners:
     - vuln
 
+  # UPSTREAM'S TEST FIXTURES ARE NOT SHIPPED, so a vulnerability in them is
+  # not a vulnerability in this package. act/runner/testdata holds tiny
+  # example actions used by upstream's own test suite, one of which carries
+  # a package-lock.json pinning @octokit and uuid versions from 2021. The
+  # deb installs the binary, its manual page and three completion files and
+  # nothing else; none of that JavaScript is compiled in - the only embedded
+  # scripts are act/runner/res/trampoline.js and hashfiles/index.js - and
+  # debian/rules runs tests from internal/ alone.
+  #
+  # THE EXCLUSION IS THIS ONE PATH, not a severity floor and not a list of
+  # accepted CVEs. If it ever stops being true that nothing under it ships,
+  # the right answer is to notice that rather than to widen this.
+  skip-dirs:
+    - act/runner/testdata
+
 # Any finding fails the run. No severity floor, on purpose: the standing rule
 # for anything published out of this tree is zero findings, low ones included.
 exit-code: 1
