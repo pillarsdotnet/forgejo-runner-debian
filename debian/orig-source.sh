@@ -47,6 +47,31 @@ if [ "$got" != "$commit" ]; then
 fi
 echo "commit verified: $got" >&2
 
+# SECURITY BUMPS BEFORE VENDORING, so the vendored tree carries the fixed
+# versions. See debian/module-security-bumps for why they live there rather
+# than in a quilt patch.
+bumps="$here/module-security-bumps"
+if [ -s "$bumps" ]; then
+    while read -r spec; do
+        case "$spec" in ''|\#*) continue ;; esac
+        module="${spec%@*}"
+        want="${spec##*@}"
+        have="$(cd "$work/src" && go list -m -f '{{.Version}}' "$module" 2>/dev/null || true)"
+        if [ -n "$have" ] && [ "$have" = "$(printf '%s\n%s\n' "$have" "$want" \
+                | sort -V | tail -1)" ] && [ "$have" != "$want" ]; then
+            # UPSTREAM HAS MOVED PAST THE BUMP. Applying it would be a
+            # downgrade and would reintroduce whatever it was fixing, so
+            # stop and make a person delete the line.
+            echo "upstream already has $module $have, above the pinned $want" >&2
+            echo "delete that line from debian/module-security-bumps" >&2
+            exit 1
+        fi
+        echo "bumping $spec" >&2
+        ( cd "$work/src" && go get "$spec" )
+    done < "$bumps"
+    ( cd "$work/src" && go mod tidy )
+fi
+
 # Vendor with the proxy still reachable - this is the one step that needs
 # the network, and it happens here rather than at build time.
 echo "vendoring the module graph" >&2

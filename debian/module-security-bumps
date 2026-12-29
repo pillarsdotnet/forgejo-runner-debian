@@ -1,0 +1,30 @@
+# Go modules upgraded above what upstream pins, because trivy fails the
+# build on them. One "module@version" per line; blank lines and comments
+# ignored. debian/orig-source.sh applies these with "go get" before it
+# vendors, so the orig tarball carries the fixed versions.
+#
+# WHY HERE AND NOT IN debian/patches. A quilt patch against go.mod would
+# also have to carry go.sum and the whole of vendor/, which is tens of
+# thousands of lines of other people's code in a file meant to show this
+# estate's changes. Applying the bump before vendoring keeps the patch to
+# what was actually written here.
+#
+# SO THE ORIG IS NOT PRISTINE UPSTREAM, and was not already: it carries a
+# vendor/ directory upstream does not ship. That is an ordinary repack, and
+# this file plus debian/changelog is the record of what differs.
+#
+# THE BINARY REPACK HID THESE. Until 2026-12-29 this package shipped
+# upstream's compiled binary and trivy scanned a stripped ELF, which told it
+# nothing about the module graph. Building from source is what surfaced
+# them; they were in the runner this estate was already running.
+#
+# Each entry is a liability: it pins a version upstream has not chosen, so a
+# new upstream release may already carry a higher one and the bump becomes
+# a DOWNGRADE. orig-source.sh refuses that rather than applying it.
+
+# CVE-2026-116591, HIGH. Denial of service via crafted zstd input.
+github.com/klauspost/compress@v1.20.2
+
+# CVE-2026-97044 HIGH and CVE-2026-97047 MEDIUM. Denial of service via
+# unrestricted DNS label length, and via a backend returning many trailers.
+golang.org/x/net@v0.64.0

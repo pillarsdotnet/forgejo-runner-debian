@@ -19,6 +19,12 @@ forgejo-runner (13.3.0-2) unstable; urgency=medium
     runner with no new configuration behaves exactly as before. The build
     asserts the patch is present rather than trusting that, since a dropped
     patch would otherwise pass every other check.
+  * Upgrade two vendored modules the scan fails on: klauspost/compress to
+    1.20.2 for CVE-2026-116591, and golang.org/x/net to 0.64.0 for
+    CVE-2026-97044 and CVE-2026-97047. THE BINARY REPACK HID THESE -- trivy
+    scanned a stripped ELF and learned nothing about the module graph, so
+    they were already in the runner this estate was running. Building from
+    source is what surfaced them.
   * The binary reports the full package version, not the upstream version.
     A runner carrying a patch must not answer "v13.3.0" to --version, which
     is how anyone would check what is running. The patch lives in the Debian
